@@ -96,103 +96,30 @@ architecture dummy_frame_generator of dummy_frame_generator is
   -------------
   -- Signals --
   -------------
-  signal tvalid_0   : std_logic;
-  signal tvalid_1   : std_logic;
-  signal tlast_0    : std_logic;
-  signal tlast_1    : std_logic;
-  signal word_count : unsigned(numbits(DUMMY_FRAME_LENGTH) - 1 downto 0);
-  signal is_header  : std_logic;
-  signal rom_addr   : unsigned(numbits(ENCODED_HEADER_ROM'length) - 1 downto 0);
-  signal rom_data   : std_logic_vector(TDATA_WIDTH - 1 downto 0);
-  signal dummy_frame_input         : axi_stream_data_bus_t(tdata(TDATA_WIDTH - 1 downto 0));
-  signal scrambled               : axi_stream_bus_t(tdata(TDATA_WIDTH - 1 downto 0), tuser(1 - 1 downto 0));
-  signal plframe                 : axi_stream_bus_t(tdata(TDATA_WIDTH - 1 downto 0), tuser(1 - 1 downto 0));
-  signal s_scrambler_tready : std_logic;
-  signal interleaver_s_tready : std_logic;
-  signal dummy_header_tlast : std_logic;
+  -- Symbol counter, points at the symbol being read
+  signal word_count   : unsigned(numbits(DUMMY_FRAME_LENGTH) - 1 downto 0);
+  signal active       : std_logic;
+  signal last_word    : std_logic;
+  signal read_en      : std_logic;
+  signal rom_addr     : std_logic_vector(numbits(ENCODED_HEADER_ROM'length) - 1 downto 0);
+
+  -- Symbol read, aligned with the ROM output
+  signal sym_tvalid   : std_logic;
+  signal sym_tready   : std_logic;
+  signal sym_tlast    : std_logic;
+  signal sym_header   : std_logic;
+  signal header_tdata : std_logic_vector(TDATA_WIDTH - 1 downto 0);
+
+  signal scrambler_s  : axi_stream_data_bus_t(tdata(TDATA_WIDTH - 1 downto 0));
+  signal scrambler_m  : axi_stream_data_bus_t(tdata(TDATA_WIDTH - 1 downto 0));
+
+  -- Output comes from the header ROM until the header is complete, then from the scrambler until its tlast
+  signal send_payload : std_logic;
+  signal header_count : unsigned(numbits(ENCODED_HEADER_ROM'length) - 1 downto 0);
+  signal m_tvalid_i   : std_logic;
+  signal m_tlast_i    : std_logic;
 
 begin
-
-  -- interleave scrambler and header
-  -- this ready logic is for both the scrambler and interleaver
-  -- the generator first generates the PLHeader when interleaver is ready, then generates the dummy data when scrambler is ready
-      dummy_frame_input.tready <= ((interleaver_s_tready and is_header) or (s_scrambler_tready and NOT(is_header)));
-
-  physical_layer_scrambler : entity work.axi_physical_layer_scrambler
-    generic map (
-      TDATA_WIDTH => TDATA_WIDTH,
-      TID_WIDTH   => 1)
-    port map (
-      clk               => clk,
-      rst               => rst,
-
-      cfg_shift_reg_init => cfg_shift_reg_init,
-
-      -- AXI input
-      s_tvalid          => (dummy_frame_input.tvalid and (NOT is_header)),
-      s_tready          => s_scrambler_tready,
-      s_tlast           => dummy_frame_input.tlast,
-      s_tdata           => dummy_frame_input.tdata,
-      s_tid             => "0",
-
-      -- AXI output
-      m_tready          => scrambled.tready,
-      m_tvalid          => scrambled.tvalid,
-      m_tlast           => scrambled.tlast,
-      m_tdata           => scrambled.tdata,
-      m_tid             => scrambled.tuser
-      );
-
-
-  arbiter_header_payload : block
-    signal tdata0_agg_in : std_logic_vector(TDATA_WIDTH + 1 - 1 downto 0);
-    signal tdata1_agg_in : std_logic_vector(TDATA_WIDTH + 1 - 1 downto 0);
-    signal tdata_agg_out : std_logic_vector(TDATA_WIDTH + 1 - 1 downto 0);
-    signal arbiter_tlast : std_logic;
-    signal selected : std_logic_vector(1 downto 0);
-  begin
-    tdata0_agg_in <= '0' & dummy_frame_input.tdata;
-    tdata1_agg_in <= scrambled.tuser & scrambled.tdata;
-
-    arbiter_header_payload_u : entity fpga_cores.axi_stream_arbiter
-      generic map (
-        MODE            => "INTERLEAVED",
-        INTERFACES      => 2,
-        DATA_WIDTH      => TDATA_WIDTH + 1,
-        REGISTER_INPUTS => False)
-      port map (
-        clk              => clk,
-        rst              => rst,
-
-        selected         => selected,
-        selected_encoded => open,
-
-        -- AXI slave input
-        s_tvalid(0)      => (dummy_frame_input.tvalid and is_header),
-        s_tvalid(1)      => scrambled.tvalid,
-
-        s_tready(0)      => interleaver_s_tready,
-        s_tready(1)      => scrambled.tready,
-
-        s_tdata(0)       => tdata0_agg_in,
-        s_tdata(1)       => tdata1_agg_in,
-
-        s_tlast(0)       => dummy_header_tlast,
-        s_tlast(1)       => scrambled.tlast,
-
-        -- AXI master output
-        m_tvalid         => plframe.tvalid,
-        m_tready         => plframe.tready,
-        m_tdata          => tdata_agg_out,
-        m_tlast          => arbiter_tlast);
-
-      (plframe.tuser, plframe.tdata) <= tdata_agg_out;
-      m_tdata <= plframe.tdata;
-      m_tvalid <= plframe.tvalid;
-      plframe.tready <= m_tready;
-      plframe.tlast <= arbiter_tlast and selected(1); -- only want the frame's tlast
-      m_tlast <= plframe.tlast;
-  end block;
 
   -------------------
   -- Port mappings --
@@ -204,63 +131,112 @@ begin
     OUTPUT_DELAY => 1)
   port map (
     clk    => clk,
-    clken  => '1',
-    addr   => std_logic_vector(rom_addr),
-    rddata => rom_data);
+    clken  => read_en,
+    addr   => rom_addr,
+    rddata => header_tdata);
+
+  -- Everything but the header is scrambled, EN 302 307-1 section 5.5.4
+  physical_layer_scrambler_u : entity work.axi_physical_layer_scrambler
+    generic map (
+      TDATA_WIDTH => TDATA_WIDTH,
+      TID_WIDTH   => 1)
+    port map (
+      clk                => clk,
+      rst                => rst,
+      cfg_shift_reg_init => cfg_shift_reg_init,
+      -- AXI input
+      s_tvalid           => scrambler_s.tvalid,
+      s_tready           => scrambler_s.tready,
+      s_tlast            => scrambler_s.tlast,
+      s_tdata            => scrambler_s.tdata,
+      s_tid              => "0",
+      -- AXI output
+      m_tready           => scrambler_m.tready,
+      m_tvalid           => scrambler_m.tvalid,
+      m_tlast            => scrambler_m.tlast,
+      m_tdata            => scrambler_m.tdata,
+      m_tid              => open);
 
   ------------------------------
   -- Asynchronous assignments --
   ------------------------------
-  dummy_frame_input.tvalid   <= tvalid_1;
-  dummy_frame_input.tlast    <= tlast_1 and tvalid_1;
-  tlast_0  <= '1' when word_count = DUMMY_FRAME_LENGTH - 1 else '0';
+  last_word <= '1' when word_count = DUMMY_FRAME_LENGTH - 1 else '0';
 
-  dummy_frame_input.tdata  <= (others => 'U') when tvalid_1 = '0' else
-              (rom_data and (TDATA_WIDTH - 1 downto 0 => is_header)) or
-              (PAYLOAD_DATA and (TDATA_WIDTH - 1 downto 0 => not is_header));
+  -- Move on only when the symbol already read has been taken
+  read_en   <= sym_tready or not sym_tvalid;
 
   -- Keep ROM addr constant when not reading from it to reduce power
-  rom_addr <= word_count(numbits(ENCODED_HEADER_ROM'length) - 1 downto 0) when is_header else
-              (others => '0');
+  rom_addr  <= std_logic_vector(word_count(rom_addr'range)) when word_count < ENCODED_HEADER_ROM'length else
+               (others => '0');
+
+  scrambler_s.tvalid <= sym_tvalid and not sym_header;
+  scrambler_s.tlast  <= sym_tlast;
+  scrambler_s.tdata  <= PAYLOAD_DATA;
+
+  sym_tready         <= m_tready and not send_payload when sym_header = '1' else scrambler_s.tready;
+  scrambler_m.tready <= m_tready and send_payload;
+
+  m_tvalid_i <= scrambler_m.tvalid when send_payload = '1' else sym_tvalid and sym_header;
+  m_tlast_i  <= scrambler_m.tvalid and scrambler_m.tlast and send_payload;
+
+  m_tvalid   <= m_tvalid_i;
+  m_tlast    <= m_tlast_i;
+  m_tdata    <= (others => 'U') when m_tvalid_i = '0' else
+                scrambler_m.tdata when send_payload = '1' else
+                header_tdata;
 
   ---------------
   -- Processes --
   ---------------
-  process(clk, rst)
+  read_p : process(clk, rst)
   begin
     if rst = '1' then
-      word_count <= (others => '1');
-      tvalid_0   <= '0';
-      tvalid_1   <= 'U';
-      tlast_1    <= 'U';
-      is_header  <= 'U';
-    elsif clk'event and clk = '1' then
-      tvalid_1 <= tvalid_0;
-      tlast_1  <= tlast_0;
-
-      -- Only reload the counter when not already sending a frame
-      if generate_frame and (not tvalid_0 or (tvalid_0 and dummy_frame_input.tready and tlast_0))then
-        word_count <= (others => '0');
-        tvalid_0   <= '1';
+      word_count <= (others => '0');
+      active     <= '0';
+      sym_tvalid <= '0';
+      sym_tlast  <= '0';
+      sym_header <= '0';
+    elsif rising_edge(clk) then
+      if active = '0' then
+        active <= generate_frame;
       end if;
 
-      if tvalid_0 = '1' and dummy_frame_input.tready = '1' then
-        word_count <= word_count + 1;
-        if word_count = DUMMY_FRAME_LENGTH - 1 then
-          word_count <= (others => '0');
-          tvalid_0   <= '0';
+      if read_en = '1' then
+        sym_tvalid <= active;
+        sym_tlast  <= active and last_word;
+        sym_header <= '0';
+
+        if word_count < ENCODED_HEADER_ROM'length then
+          sym_header <= active;
+        end if;
+
+        if active = '1' then
+          word_count <= word_count + 1;
+          if last_word = '1' then
+            word_count <= (others => '0');
+            active     <= generate_frame;
+          end if;
         end if;
       end if;
+    end if;
+  end process;
 
-      is_header <= '0';
-      dummy_header_tlast <= '0';
-      if word_count < ENCODED_HEADER_ROM'length then
-        is_header <= '1';
+  output_select_p : process(clk, rst)
+  begin
+    if rst = '1' then
+      send_payload <= '0';
+      header_count <= (others => '0');
+    elsif rising_edge(clk) then
+      if m_tvalid_i = '1' and m_tready = '1' then
+        if send_payload = '1' then
+          send_payload <= not m_tlast_i;
+        elsif header_count = ENCODED_HEADER_ROM'length - 1 then
+          header_count <= (others => '0');
+          send_payload <= '1';
+        else
+          header_count <= header_count + 1;
+        end if;
       end if;
-      if (word_count + 1 = ENCODED_HEADER_ROM'length) then
-        dummy_header_tlast <= '1' and tvalid_1;
-      end if;
-
     end if;
   end process;
 
